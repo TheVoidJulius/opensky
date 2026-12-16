@@ -1,5 +1,6 @@
 const names = {
   chatgpt: "ChatGPT",
+  claude: "Claude Code",
   api: "OpenAI",
   gemini: "Google Gemini",
   routerlive: "OpenRouter",
@@ -15,6 +16,8 @@ const names = {
 const descriptions = {
   chatgpt:
     "Uses your Codex sign-in and ChatGPT plan limits. Selected screen images and voice clips go to ChatGPT.",
+  claude:
+    "Uses your installed Claude Code sign-in and Claude plan limits. Anthropic receives prompts and screenshots on demand. Claude Code’s own tools stay off. Voice uses local Whisper.",
   api: "OpenAI bills Realtime separately from ChatGPT. While listening, audio streams to OpenAI along with selected screen images.",
   gemini:
     "While listening, Google receives mic audio and your primary screen at up to 1 frame/sec, even during silence. Free-tier data may be used to improve Google products. Replies appear as text in the bar and aren’t read aloud.",
@@ -51,7 +54,13 @@ const selected = () => $("provider").value;
 const modelId = () =>
   $("model").hidden ? $("modelList").value : $("model").value.trim();
 const chatWhisper = () => selected() === "chatgpt" && $("localVoice").checked;
-const gatewayProviders = ["trustedrouter", "vercel", "deepseek", "custom"];
+const gatewayProviders = [
+  "trustedrouter",
+  "vercel",
+  "deepseek",
+  "custom",
+  "claude",
+];
 const usesWhisper = () =>
   chatWhisper() ||
   ["studio", "ollama", ...gatewayProviders].includes(selected());
@@ -434,15 +443,20 @@ async function loadProvider(login = false, detect = false, refresh = false) {
     const listed = id !== "deepseek" || cred.saved || cred.env;
     if (!result.models.length && listed) {
       warning(
-        id === "deepseek"
-          ? tr("Couldn’t load DeepSeek models. Check your key or refresh.")
-          : id === "trustedrouter"
-            ? tr(
-                "Couldn’t load the TrustedRouter catalog. Check the model ID or refresh.",
-              )
-            : tr(
-                "Couldn’t load the gateway catalog. Check the model ID or refresh.",
-              ),
+        id === "claude"
+          ? tr(
+              result.error ||
+                "Couldn’t reach Claude Code. Refresh to try again.",
+            )
+          : id === "deepseek"
+            ? tr("Couldn’t load DeepSeek models. Check your key or refresh.")
+            : id === "trustedrouter"
+              ? tr(
+                  "Couldn’t load the TrustedRouter catalog. Check the model ID or refresh.",
+                )
+              : tr(
+                  "Couldn’t load the gateway catalog. Check the model ID or refresh.",
+                ),
       );
     }
     // Read the pick after loading so edits made during Refresh survive.

@@ -65,8 +65,20 @@ class LocalVision {
       this.partial && ((text) => this.partial(text)),
     );
   }
+  get thinking() {
+    return "Thinking locally…";
+  }
   voiceReady() {
     return ready("whisper", this.request);
+  }
+  // Subclasses that reach a different backend check it here instead.
+  async verify(signal) {
+    if (this.provider !== "studio")
+      return verifyOllama(this.model, this.request, signal);
+    if ((await studioModel(this.request, signal)) !== this.model)
+      throw Error(
+        "The Studio model changed. Refresh your connection in Settings.",
+      );
   }
   audio(bytes) {
     if (this.closed) return;
@@ -201,13 +213,8 @@ class LocalVision {
         retry;
       for (let i = 0; i < 20; i++) {
         this.arm();
-        this.status(dialogue ? "Thinking locally…" : "Looking…");
-        if (studio) {
-          if ((await studioModel(this.request, signal)) !== this.model)
-            throw Error(
-              "The Studio model changed. Refresh your connection in Settings.",
-            );
-        } else await verifyOllama(this.model, this.request, signal);
+        this.status(dialogue ? this.thinking : "Looking…");
+        await this.verify(signal);
         if (signal.aborted) return;
         if (dialogue) {
           const answer = await this.complete(messages, false, signal, {
@@ -250,7 +257,7 @@ class LocalVision {
                 images: [frame.split(",")[1]],
               },
         );
-        this.status("Thinking locally…");
+        this.status(this.thinking);
         const content = await this.complete(messages, !!target, signal);
         if (signal.aborted) return;
         if (target) {
@@ -331,3 +338,4 @@ class LocalVision {
   }
 }
 module.exports = LocalVision;
+module.exports.format = format;

@@ -46,6 +46,7 @@ const { windowsApps, openWindowsApp } = require("./windows-apps");
 const Live = require("./realtime");
 const { Gemini } = require("./gemini");
 const LocalVision = require("./local-vision");
+const { ClaudeCode, claudeModels, claudeStatus } = require("./claude-code");
 const MiniCPM = require("./minicpm");
 const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
 const { DeepSeek, deepseekModels } = require("./deepseek");
@@ -360,6 +361,23 @@ function settings() {
   };
 }
 setupHandler("gatewayModels", async (_, id) => {
+  if (id === "claude") {
+    const [state, speech] = await Promise.all([
+      claudeStatus().then(
+        () => ({}),
+        (e) => ({ error: e.message }),
+      ),
+      ready("whisper").then(
+        () => true,
+        () => false,
+      ),
+    ]);
+    return {
+      models: state.error ? [] : claudeModels.map((id) => ({ id })),
+      speech,
+      error: state.error,
+    };
+  }
   const list = {
     trustedrouter: trustedRouterModels,
     vercel: gatewayModels,
@@ -945,6 +963,7 @@ function connect() {
     );
   const Client = {
     chatgpt: Subscription,
+    claude: ClaudeCode,
     api: Live,
     gemini: Gemini,
     routerlive: Gemini,
@@ -1105,6 +1124,7 @@ ipcMain.handle("voice", async (_, automatic = false) => {
       "vercel",
       "deepseek",
       "custom",
+      "claude",
     ].includes(provider()) ||
       (provider() === "chatgpt" && config.localVoice)) &&
     !whisperLanguage(config.language)
