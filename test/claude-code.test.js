@@ -280,3 +280,24 @@ test("Claude Code request keeps only the newest screenshot", () => {
   assert.equal(message.message.content[0].source.media_type, "image/webp");
   checkInit(init());
 });
+
+test("Claude Code stops the CLI when the request is cancelled", async () => {
+  const calls = [];
+  const controller = new AbortController();
+  const spawn = (...args) => {
+    const child = fakeClaude([], calls)(...args);
+    // Never answers: only the abort can end this run.
+    child.stdin.removeAllListeners("end");
+    return child;
+  };
+  const pending = ask([{ role: "user", content: "wait" }], {
+    model: "sonnet",
+    command,
+    env: {},
+    spawn,
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(Error("Cancelled.")), 10);
+  await assert.rejects(pending, /Cancelled/);
+  assert.ok(calls[0].child.killed);
+});
