@@ -21,10 +21,30 @@ const statusTimeout = 20000;
 // The only tool Claude Code adds by itself in print mode with --json-schema.
 // It returns the structured reply and cannot touch the computer.
 const allowedTools = new Set(["StructuredOutput"]);
-const signIn =
-  "Run claude in a terminal and sign in with your Claude account, then click Refresh.";
-const install =
-  "Install Claude Code, sign in with your Claude account, then reopen Settings.";
+const exitTimeout = 10000;
+// Claude Code plans that bill to a Claude subscription, as `claude auth status`
+// reports them. Anything else is refused before a screenshot is taken.
+const plans = new Set(["pro", "max", "team", "enterprise"]);
+// The bar only ever shows one of these. CLI output can hold private paths or
+// account details, so it is never forwarded.
+const messages = {
+  install:
+    "Install Claude Code, sign in with your Claude account, then reopen Settings.",
+  signIn:
+    "Run claude in a terminal and sign in with your Claude account, then click Refresh.",
+  billing:
+    "Claude Code isn’t using a Claude subscription. Run claude, sign in with your Claude Pro or Max account, then click Refresh.",
+  plan: "Opensky couldn’t confirm your Claude plan. Update Claude Code, then click Refresh.",
+  tools:
+    "Claude Code started with tools Opensky can’t allow. Update Claude Code and try again.",
+  limit: "You’ve reached your Claude plan’s usage limit. Try again later.",
+  timeout: "Claude Code took too long to reply. Try a shorter request.",
+  failed:
+    "Claude Code couldn’t finish this request. Check that claude works in a terminal, then try again.",
+};
+// Only failures with one of the messages above reach the bar.
+class Failure extends Error {}
+const fail = (name) => new Failure(messages[name]);
 
 function command(env = process.env) {
   const win = process.platform === "win32";
@@ -56,7 +76,7 @@ function command(env = process.env) {
     );
     if (win && existsSync(js)) return ["node.exe", [js]];
   }
-  throw Error(install);
+  throw fail("install");
 }
 
 // Pass only what the CLI needs to find its own sign-in, temp space and proxy.
@@ -115,9 +135,9 @@ function checkInit(message) {
     servers.length ||
     plugins.some((plugin) => plugin?.path !== "builtin")
   )
-    throw Error(
-      "Claude Code started with tools Opensky can’t allow. Update Claude Code and try again.",
-    );
+    throw fail("tools");
+  // "none" means the run signs in with the Claude account, not an API key.
+  if (message.apiKeySource !== "none") throw fail("billing");
 }
 
 function arguments_(model, system, schema) {
@@ -150,59 +170,78 @@ function arguments_(model, system, schema) {
   ];
 }
 
-function collect(child, signal, timeout, onLine) {
+// The reply only counts once the CLI exits cleanly with exactly one result.
+// Cancellation and the deadline stay active until then.
+function collect(child, signal, { timeout, exit }, onEvent) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const errors = [];
-    const finish = (error, value) => {
+    let result;
+    let exitTimer;
+    const finish = (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(exitTimer);
       signal?.removeEventListener("abort", abort);
-      if (error && child.exitCode === null) child.kill();
-      if (error) reject(error);
-      else resolve(value);
+      if (error) {
+        if (child.exitCode === null && !child.killed) child.kill();
+        reject(error);
+      } else resolve(result);
     };
     const abort = () => finish(signal.reason ?? Error("Cancelled."));
-    const timer = setTimeout(
-      () =>
-        finish(
-          Error(
-            "Claude Code took more than " +
-              timeout / 1000 +
-              " seconds to reply. Try a shorter request.",
-          ),
-        ),
-      timeout,
-    );
+    const timer = setTimeout(() => finish(fail("timeout")), timeout);
     if (signal?.aborted) return abort();
     signal?.addEventListener("abort", abort, { once: true });
-    child.on("error", (e) => finish(e.code === "ENOENT" ? Error(install) : e));
-    child.stderr?.on("data", (d) => errors.push(String(d)));
+    child.on("error", (e) =>
+      finish(fail(e.code === "ENOENT" ? "install" : "failed")),
+    );
+    // Drained but never shown. It can hold paths and account details.
+    child.stderr?.resume();
     const lines = createInterface({ input: child.stdout });
     lines.on("line", (line) => {
       if (settled || !line.trim()) return;
+      let event;
       try {
-        const value = onLine(line);
-        if (value !== undefined) finish(null, value);
+        event = JSON.parse(line);
+      } catch {
+        return;
+      }
+      try {
+        if (!onEvent(event)) return;
+        // A second terminal record contradicts the first.
+        if (result) throw fail("failed");
+        result = event;
+        exitTimer = setTimeout(() => finish(fail("failed")), exit);
       } catch (e) {
         finish(e);
       }
     });
     child.on("close", (code) =>
-      finish(
-        Error(
-          errors.join("").trim().split("\n").pop()?.slice(0, 200) ||
-            "Claude Code stopped (" + code + ") before replying.",
-        ),
-      ),
+      finish(code === 0 && result ? null : fail("failed")),
     );
   });
 }
 
+function account(data) {
+  if (data?.loggedIn !== true) throw fail("signIn");
+  if (data.authMethod !== "claude.ai" || data.apiProvider !== "firstParty")
+    throw fail("billing");
+  if (!plans.has(data.subscriptionType)) throw fail("plan");
+  return { plan: data.subscriptionType };
+}
+
 // Reads only the CLI's own summary. The account e-mail is never kept.
 async function status(options = {}) {
-  const { spawn = spawnProcess, env = process.env } = options;
+  try {
+    return await readStatus(options);
+  } catch (e) {
+    if (options.signal?.aborted || e instanceof Failure) throw e;
+    throw fail("signIn");
+  }
+}
+async function readStatus(options) {
+  const { spawn = spawnProcess, env = process.env, signal } = options;
+  if (signal?.aborted) throw signal.reason ?? Error("Cancelled.");
   const [program, args] = (options.command ?? command)(env);
   const child = spawn(program, [...args, "auth", "status", "--json"], {
     cwd: tmpdir(),
@@ -211,25 +250,31 @@ async function status(options = {}) {
     windowsHide: true,
   });
   let text = "";
+  const stop = () => child.kill();
   const done = new Promise((resolve, reject) => {
-    child.on("error", (e) => reject(e.code === "ENOENT" ? Error(install) : e));
+    child.on("error", (e) =>
+      reject(fail(e.code === "ENOENT" ? "install" : "signIn")),
+    );
     child.stdout.on("data", (d) => (text += d));
+    child.stderr?.resume();
     child.on("close", resolve);
   });
-  const timer = setTimeout(() => child.kill(), statusTimeout);
+  const timer = setTimeout(stop, statusTimeout);
+  signal?.addEventListener("abort", stop, { once: true });
   try {
     await done;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
+  if (signal?.aborted) throw signal.reason ?? Error("Cancelled.");
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    throw Error(signIn);
+    throw fail("signIn");
   }
-  if (data?.loggedIn !== true) throw Error(signIn);
-  return { plan: typeof data.planTier === "string" ? data.planTier : "" };
+  return account(data);
 }
 
 function mediaType(data) {
@@ -283,6 +328,18 @@ function request(messages) {
 }
 
 async function ask(messages, options) {
+  const { signal } = options;
+  // Nothing starts and no request data leaves after a cancel.
+  if (signal?.aborted) throw signal.reason ?? Error("Cancelled.");
+  try {
+    return await run(messages, options);
+  } catch (e) {
+    if (signal?.aborted) throw signal.reason ?? e;
+    throw e instanceof Failure ? e : fail("failed");
+  }
+}
+
+async function run(messages, options) {
   const {
     model,
     schema,
@@ -299,6 +356,7 @@ async function ask(messages, options) {
   try {
     const file = join(folder, "system.txt");
     writeFileSync(file, system, { mode: 0o600 });
+    if (signal?.aborted) throw signal.reason ?? Error("Cancelled.");
     const child = spawn(
       program,
       [...args, ...arguments_(model, file, schema)],
@@ -317,39 +375,37 @@ async function ask(messages, options) {
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify(message) + "\n");
     let checked = false;
-    const result = await collect(child, signal, timeout, (line) => {
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        return;
-      }
-      if (event.type === "system" && event.subtype === "init") {
-        checkInit(event);
-        checked = true;
-        return;
-      }
-      if (event.type !== "result") return;
-      // Never use a reply from a run whose tools weren't checked.
-      if (!checked) throw Error("Claude Code didn’t report its tools.");
-      return event;
-    });
+    const result = await collect(
+      child,
+      signal,
+      { timeout, exit: options.exitTimeout ?? exitTimeout },
+      (event) => {
+        if (event.type === "system" && event.subtype === "init") {
+          checkInit(event);
+          checked = true;
+          return false;
+        }
+        if (event.type !== "result") return false;
+        // Never use a reply from a run whose tools weren't checked.
+        if (!checked) throw fail("tools");
+        return true;
+      },
+    );
     if (result.is_error || result.subtype !== "success")
-      throw Error(
-        (typeof result.result === "string" &&
-          result.result.trim().slice(0, 200)) ||
-          "Claude Code couldn’t finish this request.",
+      throw fail(
+        /usage limit|rate limit|limit reached/i.test(String(result.result))
+          ? "limit"
+          : "failed",
       );
     if (schema) {
       if (
         !result.structured_output ||
         typeof result.structured_output !== "object"
       )
-        throw Error("Claude Code didn’t return a structured reply.");
+        throw fail("failed");
       return JSON.stringify(result.structured_output);
     }
-    if (typeof result.result !== "string")
-      throw Error("Missing Claude Code response.");
+    if (typeof result.result !== "string") throw fail("failed");
     return result.result;
   } finally {
     // Windows can't remove the working folder of a running process. The
@@ -375,13 +431,12 @@ class ClaudeCode extends LocalVision {
   get thinking() {
     return "Asking Claude…";
   }
-  async verify() {
-    // Checked once per session. A later sign-out shows up as a failed reply.
-    this.signedIn ??= status(this.options).catch((e) => {
-      this.signedIn = undefined;
-      throw e;
-    });
-    await this.signedIn;
+  // Checked at the start of every request, before the first screenshot, so a
+  // changed sign-in is caught. Each run also confirms it in its init report.
+  async verify(signal) {
+    if (this.verified === signal) return;
+    await status({ ...this.options, signal });
+    this.verified = signal;
   }
   complete(messages, point, signal, { textOnly = false } = {}) {
     return ask(messages, {

@@ -17,6 +17,7 @@ const init = (extra = {}) => ({
   subtype: "init",
   tools: ["StructuredOutput"],
   mcp_servers: [],
+  apiKeySource: "none",
   plugins: [{ name: "builtin-helper", path: "builtin" }],
   ...extra,
 });
@@ -162,7 +163,7 @@ test("Claude Code never uses a reply that arrives before the tool report", async
       env: {},
       spawn: fakeClaude([result(), init()]),
     }),
-    /didn’t report its tools/,
+    /tools Opensky can’t allow/,
   );
 });
 
@@ -181,7 +182,7 @@ test("Claude Code reports plan limits and other CLI errors", async () => {
         }),
       ]),
     }),
-    /usage limit reached/,
+    /usage limit/,
   );
 });
 
@@ -201,7 +202,13 @@ test("Claude Code sign-in check reads only whether the CLI is signed in", async 
     await claudeStatus({
       command,
       env: {},
-      spawn: status({ loggedIn: true, planTier: "pro", email: "a@b.test" }),
+      spawn: status({
+        loggedIn: true,
+        authMethod: "claude.ai",
+        apiProvider: "firstParty",
+        subscriptionType: "pro",
+        email: "a@b.test",
+      }),
     }),
     { plan: "pro" },
   );
@@ -250,7 +257,14 @@ test("Claude Code turns a screenshot step into desktop steps Opensky validates",
             child.stderr = new PassThrough();
             child.kill = () => {};
             setImmediate(() => {
-              child.stdout.end('{"loggedIn":true}');
+              child.stdout.end(
+                JSON.stringify({
+                  loggedIn: true,
+                  authMethod: "claude.ai",
+                  apiProvider: "firstParty",
+                  subscriptionType: "max",
+                }),
+              );
               setImmediate(() => child.emit("close", 0));
             });
             return child;
@@ -300,4 +314,200 @@ test("Claude Code stops the CLI when the request is cancelled", async () => {
   setTimeout(() => controller.abort(Error("Cancelled.")), 10);
   await assert.rejects(pending, /Cancelled/);
   assert.ok(calls[0].child.killed);
+});
+
+// Regression tests from the review on #171.
+function fakeRun(lines, { exit = 0, hang = false, stderr = "" } = {}, calls) {
+  return (program, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.exitCode = null;
+    child.killed = false;
+    child.kill = () => {
+      if (child.killed) return;
+      child.killed = true;
+      setImmediate(() => {
+        child.exitCode = 1;
+        child.emit("close", 1);
+      });
+    };
+    const call = { program, args, options, child, input: "", writes: 0 };
+    calls?.push(call);
+    child.stdin.on("data", (d) => {
+      call.writes++;
+      call.input += d;
+    });
+    child.stdin.on("end", () => {
+      if (stderr) child.stderr.write(stderr);
+      for (const line of lines) child.stdout.write(JSON.stringify(line) + "\n");
+      if (hang) return;
+      child.stdout.end();
+      setTimeout(() => {
+        if (child.killed) return;
+        child.exitCode = exit;
+        child.emit("close", exit);
+      }, 20);
+    });
+    return child;
+  };
+}
+const subscription = {
+  loggedIn: true,
+  authMethod: "claude.ai",
+  apiProvider: "firstParty",
+  subscriptionType: "pro",
+};
+function statusRun(data) {
+  return () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    setImmediate(() => {
+      child.stdout.end(typeof data === "string" ? data : JSON.stringify(data));
+      setImmediate(() => child.emit("close", 0));
+    });
+    return child;
+  };
+}
+// A ClaudeCode session whose sign-in check and print runs are both fake.
+function session({ account = subscription, runs = [] } = {}) {
+  const seen = { frames: 0, acted: [], errors: [], done: [], calls: [] };
+  const client = new ClaudeCode(
+    null,
+    {
+      provider: "claude",
+      model: "sonnet",
+      preferences: "",
+      arm() {},
+      cancel() {},
+      status() {},
+      frame: async () => {
+        seen.frames++;
+        return "data:image/png;base64,iVBORw0KGgo=";
+      },
+      act: async (checked) => seen.acted.push(checked),
+      done: (text) => seen.done.push(text),
+      error: (text) => seen.errors.push(text),
+    },
+    {
+      command,
+      env: {},
+      exitTimeout: 50,
+      spawn: (...args) =>
+        args[1].includes("auth")
+          ? statusRun(account)()
+          : (runs.shift() ?? fakeRun([init(), result()]))(...args),
+    },
+  );
+  const original = client.options.spawn;
+  client.options.spawn = (...args) => {
+    if (!args[1].includes("auth")) seen.calls.push(args);
+    return original(...args);
+  };
+  return { client, seen };
+}
+const plan = result({
+  structured_output: { answer: "", steps: [{ action: "scroll", dy: 600 }] },
+});
+
+test("Claude Code never acts on a plan followed by an error result", async () => {
+  const { client, seen } = session({
+    runs: [
+      fakeRun([
+        init(),
+        plan,
+        result({ is_error: true, subtype: "error_during_execution" }),
+      ]),
+    ],
+  });
+  await client.ask("scroll down");
+  assert.equal(seen.acted.length, 0);
+  assert.equal(seen.errors.length, 1);
+});
+
+test("Claude Code never acts on a plan from a run that exits with an error", async () => {
+  const { client, seen } = session({
+    runs: [fakeRun([init(), plan], { exit: 1 })],
+  });
+  await client.ask("scroll down");
+  assert.equal(seen.acted.length, 0);
+  assert.equal(seen.errors.length, 1);
+});
+
+test("Claude Code stops a CLI that hangs after its result", async () => {
+  const calls = [];
+  await assert.rejects(
+    ask([{ role: "user", content: "hi" }], {
+      model: "sonnet",
+      command,
+      env: {},
+      exitTimeout: 50,
+      spawn: fakeRun([init(), result()], { hang: true }, calls),
+    }),
+  );
+  assert.ok(calls[0].child.killed);
+});
+
+test("Claude Code refuses API-key, unknown and missing sign-ins before any capture", async () => {
+  for (const account of [
+    { loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" },
+    { ...subscription, authMethod: "something-new" },
+    { ...subscription, apiProvider: "bedrock" },
+    { ...subscription, subscriptionType: undefined },
+    { loggedIn: true },
+    "not json",
+  ]) {
+    const { client, seen } = session({ account });
+    await client.ask("scroll down");
+    assert.equal(seen.frames, 0, JSON.stringify(account));
+    assert.equal(seen.calls.length, 0, JSON.stringify(account));
+    assert.equal(seen.errors.length, 1, JSON.stringify(account));
+  }
+});
+
+test("Claude Code rejects a run that reports an API key source", async () => {
+  await assert.rejects(
+    ask([{ role: "user", content: "hi" }], {
+      model: "sonnet",
+      command,
+      env: {},
+      spawn: fakeRun([init({ apiKeySource: "ANTHROPIC_API_KEY" }), result()]),
+    }),
+  );
+});
+
+test("Claude Code keeps CLI diagnostics out of the bar", async () => {
+  const secret = "/home/synthetic-user/.private/diagnostic-7f3a";
+  for (const run of [
+    fakeRun([init()], { exit: 1, stderr: "Error: open " + secret + "\n" }),
+    fakeRun([
+      init(),
+      result({ is_error: true, result: "Failed reading " + secret }),
+    ]),
+  ]) {
+    const { client, seen } = session({ runs: [run] });
+    await client.ask("scroll down");
+    assert.equal(seen.errors.length, 1);
+    assert.ok(!seen.errors[0].includes("synthetic-user"), seen.errors[0]);
+    assert.ok(seen.errors[0].length < 160);
+  }
+});
+
+test("Claude Code sends nothing when the request is already cancelled", async () => {
+  const calls = [];
+  const controller = new AbortController();
+  controller.abort(Error("Cancelled."));
+  await assert.rejects(
+    ask([{ role: "user", content: "hi", images: ["iVBORw0KGgo="] }], {
+      model: "sonnet",
+      command,
+      env: {},
+      signal: controller.signal,
+      spawn: fakeRun([init(), result()], {}, calls),
+    }),
+  );
+  assert.equal(calls.length, 0);
 });
