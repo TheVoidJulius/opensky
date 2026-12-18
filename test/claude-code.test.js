@@ -511,3 +511,91 @@ test("Claude Code sends nothing when the request is already cancelled", async ()
   );
   assert.equal(calls.length, 0);
 });
+
+// Regression tests from the second review on #171.
+function statusProcess(data, { exit = 0, signal = null, hang = false } = {}) {
+  return () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.kill = () => {
+      if (child.killed) return;
+      child.killed = true;
+      setImmediate(() => child.emit("close", null, "SIGTERM"));
+    };
+    setImmediate(() => {
+      // The summary is always complete before the process ends.
+      child.stdout.write(JSON.stringify(data));
+      child.stdout.end();
+      if (hang) return;
+      setImmediate(() => {
+        child.exitCode = exit;
+        child.emit("close", exit, signal);
+      });
+    });
+    return child;
+  };
+}
+// Counts captures and print-mode launches around a scripted sign-in check.
+function counted(statuses, runs = []) {
+  const seen = { frames: 0, launches: 0, acted: [], errors: [], done: [] };
+  const client = new ClaudeCode(
+    null,
+    {
+      provider: "claude",
+      model: "sonnet",
+      preferences: "",
+      arm() {},
+      cancel() {},
+      status() {},
+      frame: async () => {
+        seen.frames++;
+        return "data:image/png;base64,iVBORw0KGgo=";
+      },
+      act: async (checked) => {
+        seen.acted.push(checked);
+      },
+      done: (text) => seen.done.push(text),
+      error: (text) => seen.errors.push(text),
+    },
+    {
+      command,
+      env: {},
+      exitTimeout: 50,
+      statusTimeout: 50,
+      spawn: (...args) => {
+        if (args[1].includes("auth")) return statuses.shift()(...args);
+        seen.launches++;
+        return (runs.shift() ?? fakeRun([init(), result()]))(...args);
+      },
+    },
+  );
+  return { client, seen };
+}
+
+test("Claude Code ignores a valid sign-in summary from a failed status check", async () => {
+  for (const [label, options] of [
+    ["nonzero exit", { exit: 1 }],
+    ["signal termination", { exit: null, signal: "SIGKILL" }],
+    ["timeout", { hang: true }],
+  ]) {
+    const { client, seen } = counted([statusProcess(subscription, options)]);
+    await client.ask("scroll down");
+    assert.equal(seen.frames, 0, label);
+    assert.equal(seen.launches, 0, label);
+    assert.equal(seen.errors.length, 1, label);
+  }
+});
+
+test("Claude Code checks the account again before every new screenshot", async () => {
+  const { client, seen } = counted(
+    [statusProcess(subscription), statusProcess({ loggedIn: false })],
+    [fakeRun([init(), plan])],
+  );
+  await client.ask("scroll down");
+  assert.equal(seen.acted.length, 1);
+  assert.equal(seen.frames, 1);
+  assert.equal(seen.launches, 1);
+  assert.equal(seen.errors.length, 1);
+});

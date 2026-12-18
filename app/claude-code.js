@@ -250,24 +250,32 @@ async function readStatus(options) {
     windowsHide: true,
   });
   let text = "";
-  const stop = () => child.kill();
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    child.kill();
+  };
   const done = new Promise((resolve, reject) => {
     child.on("error", (e) =>
       reject(fail(e.code === "ENOENT" ? "install" : "signIn")),
     );
     child.stdout.on("data", (d) => (text += d));
     child.stderr?.resume();
-    child.on("close", resolve);
+    child.on("close", (code, killed) => resolve({ code, killed }));
   });
-  const timer = setTimeout(stop, statusTimeout);
+  const timer = setTimeout(stop, options.statusTimeout ?? statusTimeout);
   signal?.addEventListener("abort", stop, { once: true });
+  let exit;
   try {
-    await done;
+    exit = await done;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", stop);
   }
   if (signal?.aborted) throw signal.reason ?? Error("Cancelled.");
+  // Only a summary from a check that finished on its own counts, even when
+  // complete output was buffered before a failure, timeout or kill.
+  if (stopped || exit.code !== 0 || exit.killed) throw fail("signIn");
   let data;
   try {
     data = JSON.parse(text);
@@ -431,12 +439,12 @@ class ClaudeCode extends LocalVision {
   get thinking() {
     return "Asking Claude…";
   }
-  // Checked at the start of every request, before the first screenshot, so a
-  // changed sign-in is caught. Each run also confirms it in its init report.
+  // LocalVision calls this before every screenshot, so the account is checked
+  // again before each frame is taken and sent, not once per request. The
+  // run's init report is checked too, but only after the request has been
+  // handed to the CLI, so it can reject a reply, not stop the send.
   async verify(signal) {
-    if (this.verified === signal) return;
     await status({ ...this.options, signal });
-    this.verified = signal;
   }
   complete(messages, point, signal, { textOnly = false } = {}) {
     return ask(messages, {

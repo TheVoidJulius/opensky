@@ -17,7 +17,7 @@ const descriptions = {
   chatgpt:
     "Uses your Codex sign-in and ChatGPT plan limits. Selected screen images and voice clips go to ChatGPT.",
   claude:
-    "Needs Claude Code signed in with a Claude Pro, Max, Team or Enterprise plan. Opensky checks the sign-in before each request and stops if Claude Code would use an API key or another provider. Anthropic receives prompts and screenshots on demand. Claude Code’s own tools stay off. Voice uses local Whisper.",
+    "Needs Claude Code signed in with a Claude Pro, Max, Team or Enterprise plan. Opensky checks the sign-in before each screenshot and stops if Claude Code would use an API key or another provider. Anthropic receives prompts and screenshots on demand. Claude Code’s own tools stay off. Voice uses local Whisper.",
   api: "OpenAI bills Realtime separately from ChatGPT. While listening, audio streams to OpenAI along with selected screen images.",
   gemini:
     "While listening, Google receives mic audio and your primary screen at up to 1 frame/sec, even during silence. Free-tier data may be used to improve Google products. Replies appear as text in the bar and aren’t read aloud.",
